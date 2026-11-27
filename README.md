@@ -1,8 +1,12 @@
 # DiskMon
 
+![DiskMon main window](docs/screenshot.png)
+
 DiskMon is a small Windows disk I/O monitor. It shows, per drive, how fast data is read and written right now, how much has been read and written since the program started, and which processes and files are responsible.
 
 It is a single native Win32 executable written in C++ with no external dependencies.
+
+DiskMon was made with the help of [Claude](https://claude.ai), Anthropic's AI assistant.
 
 ## Features
 
@@ -106,6 +110,7 @@ Only `diskmon.exe` is needed. It is statically linked, so it needs no MSYS2 or G
 | `diskmon.manifest` | Requests administrator rights and common controls v6 |
 | `diskmon.ico` | Application icon (generated) |
 | `tools/mkicon.cpp` | Generates `diskmon.ico` |
+| `docs/screenshot.png` | Screenshot used in this README |
 | `build.bat` | Build script |
 | `.github/workflows/build.yml` | GitHub Actions build workflow (manual) |
 
