@@ -1,0 +1,38 @@
+name: Build
+
+# Runs only when started manually: Actions tab -> Build -> Run workflow.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 (UCRT64 gcc)
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Build
+        shell: cmd
+        env:
+          MSYS2_BIN: ${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin
+        run: build.bat
+
+      - name: Upload diskmon.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: diskmon
+          path: |
+            diskmon.exe
+            README.md
+          if-no-files-found: error
