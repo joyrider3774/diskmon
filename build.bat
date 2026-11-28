@@ -13,7 +13,7 @@ if not exist diskmon.ico (
 
 windres diskmon.rc -O coff -o diskmon_res.o || goto :fail
 g++ -O2 -std=c++17 -Wall -municode -mwindows -static -o diskmon.exe diskmon.cpp diskmon_res.o ^
-    -lcomctl32 -ladvapi32 -lpdh -lshell32 -luser32 -lgdi32 -lkernel32 || goto :fail
+    -lcomctl32 -ladvapi32 -lpdh -lshell32 -lole32 -luser32 -lgdi32 -lkernel32 || goto :fail
 del diskmon_res.o
 echo Built diskmon.exe
 exit /b 0

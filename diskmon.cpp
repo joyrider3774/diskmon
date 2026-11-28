@@ -18,6 +18,8 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <windowsx.h>
 #include <sddl.h>
 #include <commctrl.h>
 #include <evntrace.h>
@@ -89,6 +91,8 @@ struct Agg {
     // UI-thread only (accessed with g_lock held)
     IoCount prev[NBUCKET];
     double rr[NBUCKET] = {}, wr[NBUCKET] = {}, rrAll = 0, wrAll = 0;
+    std::wstring image;        // full executable path, looked up once on first I/O
+    bool imageTried = false;
 };
 
 struct GroupEntry;
@@ -246,20 +250,31 @@ static uint32_t ResolveFile(uint64_t key, uint64_t obj) {
     return idx;
 }
 
-static std::wstring QueryProcessName(DWORD pid) {
-    if (pid == 0) return L"Idle";
-    if (pid == 4) return L"System";
-    if (pid == 0xFFFFFFFF) return L"<unknown>";
-    std::wstring name;
+// Full path of a running process's executable, or "" if it cannot be queried.
+static std::wstring QueryImagePath(DWORD pid) {
+    if (pid == 0 || pid == 0xFFFFFFFF) return std::wstring();
+    if (pid == 4) {   // System: the kernel image
+        wchar_t sys[MAX_PATH];
+        UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+        return n && n < MAX_PATH ? std::wstring(sys) + L"\\ntoskrnl.exe" : std::wstring();
+    }
+    std::wstring path;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (h) {
         wchar_t buf[MAX_PATH * 2];
         DWORD sz = (DWORD)(sizeof(buf) / sizeof(buf[0]));
-        if (QueryFullProcessImageNameW(h, 0, buf, &sz)) name = BaseName(buf);
+        if (QueryFullProcessImageNameW(h, 0, buf, &sz)) path.assign(buf, sz);
         CloseHandle(h);
     }
-    if (name.empty()) name = L"<pid " + std::to_wstring(pid) + L">";
-    return name;
+    return path;
+}
+
+static std::wstring QueryProcessName(DWORD pid) {
+    if (pid == 0) return L"Idle";
+    if (pid == 4) return L"System";
+    if (pid == 0xFFFFFFFF) return L"<unknown>";
+    std::wstring path = QueryImagePath(pid);
+    return path.empty() ? L"<pid " + std::to_wstring(pid) + L">" : BaseName(path);
 }
 
 // Process objects live in g_pidMap; they only enter g_procs once they do I/O.
@@ -688,7 +703,7 @@ static bool RefreshDrives() {
 // UI
 // ---------------------------------------------------------------------------
 enum { IDC_DRIVES = 101, IDC_PROCS, IDC_FILES, IDC_PAGING, IDC_RESET, IDC_STATUS, IDC_LBL1, IDC_LBL2, IDC_LBL3, IDC_GROUP };
-enum { IDM_RESET = 201, IDM_TOTRAY, IDM_EXIT, IDM_AUTOSTART, IDM_STARTMIN, IDM_SHOW };
+enum { IDM_RESET = 201, IDM_TOTRAY, IDM_EXIT, IDM_AUTOSTART, IDM_STARTMIN, IDM_SHOW, IDM_OPENFOLDER, IDM_COPYPATH };
 static const UINT_PTR TIMER_ID = 1;
 static const UINT WM_TRAY = WM_APP + 1;        // tray icon callback
 static const UINT WM_SHOWME = WM_APP + 2;      // sent by a second instance
@@ -1115,8 +1130,19 @@ static void UpdateRates(double dt) {
             a->wrAll += a->wr[b];
         }
         g_rateAggs.push_back(a);
-        if (a->isGroup) UpdateTopWriters(static_cast<GroupEntry*>(a), g_topGroup);
-        else UpdateTopWriters(static_cast<ProcEntry*>(a), g_topProc);
+        if (a->isGroup) {
+            UpdateTopWriters(static_cast<GroupEntry*>(a), g_topGroup);
+        } else {
+            ProcEntry* p = static_cast<ProcEntry*>(a);
+            UpdateTopWriters(p, g_topProc);
+            // Remember the executable path while the process is still running,
+            // so the folder can still be opened after it has exited.
+            if (!p->imageTried && p->alive) {
+                p->imageTried = true;
+                p->image = QueryImagePath(p->pid);
+            }
+            if (p->group && p->group->image.empty() && !p->image.empty()) p->group->image = p->image;
+        }
     }
     g_dirtyAggs.clear();
 }
@@ -1444,6 +1470,122 @@ static void OnGetDispInfo(NMLVDISPINFOW* di) {
     lstrcpynW(di->item.pszText, (*rows)[i][c].c_str(), di->item.cchTextMax);
 }
 
+// ---- File list context menu ----------------------------------------------------
+
+// Turns a file list path into one Explorer understands. Returns an empty string for
+// paths that cannot be opened (unresolved files, unknown devices).
+static std::wstring ExplorerPath(const std::wstring& p) {
+    if (p.size() >= 3 && iswalpha(p[0]) && p[1] == L':' && p[2] == L'\\') return p;
+    static const wchar_t kMup[] = L"\\device\\mup\\";
+    const size_t n = wcslen(kMup);
+    if (p.size() > n && ToLower(p.substr(0, n)) == kMup) return L"\\\\" + p.substr(n);   // network share
+    return std::wstring();
+}
+
+static void CopyToClipboard(HWND hwnd, const std::wstring& s) {
+    if (!OpenClipboard(hwnd)) return;
+    EmptyClipboard();
+    size_t bytes = (s.size() + 1) * sizeof(wchar_t);
+    if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+        memcpy(GlobalLock(h), s.c_str(), bytes);
+        GlobalUnlock(h);
+        if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
+    }
+    CloseClipboard();
+}
+
+// Opens the file's folder in Explorer with the file selected. If the file no longer
+// exists, opens the nearest folder above it that still does.
+static void OpenInExplorer(HWND hwnd, const std::wstring& path) {
+    DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES) {
+        if (PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(path.c_str())) {
+            HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+            ILFree(pidl);
+            if (SUCCEEDED(hr)) return;
+        }
+        std::wstring args = L"/select,\"" + path + L"\"";
+        ShellExecuteW(hwnd, nullptr, L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    std::wstring dir = path;
+    for (;;) {
+        size_t cut = dir.find_last_of(L'\\');
+        if (cut == std::wstring::npos || cut < 2) break;
+        dir.resize(cut);
+        std::wstring probe = dir.size() == 2 ? dir + L"\\" : dir;   // "C:" -> "C:\"
+        DWORD a = GetFileAttributesW(probe.c_str());
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
+            ShellExecuteW(hwnd, L"open", probe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return;
+        }
+    }
+    MessageBoxW(hwnd, (L"The file and its folder no longer exist:\n\n" + path).c_str(), L"DiskMon",
+                MB_OK | MB_ICONINFORMATION);
+}
+
+// Finds the row a context menu was opened on and where to show the menu.
+// lp is the WM_CONTEXTMENU position: screen coordinates, or -1 when opened from the keyboard.
+static int ContextMenuRow(HWND lv, LPARAM lp, POINT* pt) {
+    int sel = ListView_GetNextItem(lv, -1, LVNI_SELECTED);
+    *pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    if (lp != -1) {
+        LVHITTESTINFO ht = {};
+        ht.pt = *pt;
+        ScreenToClient(lv, &ht.pt);
+        return ListView_HitTest(lv, &ht);
+    }
+    if (sel >= 0) {
+        RECT rc;
+        ListView_GetItemRect(lv, sel, &rc, LVIR_LABEL);
+        *pt = {rc.left, rc.bottom};
+        ClientToScreen(lv, pt);
+    }
+    return sel;
+}
+
+// Shows the "Open folder / Copy path" menu for a path. 'path' is what is displayed;
+// it may be an NT path that Explorer cannot open, in which case opening is disabled.
+// Takes 'path' by value: the timer keeps rebuilding the lists while the menu is open.
+static void ShowPathMenu(HWND hwnd, POINT pt, std::wstring path, const wchar_t* copyLabel) {
+    const std::wstring exPath = ExplorerPath(path);
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | (exPath.empty() ? MF_GRAYED : 0), IDM_OPENFOLDER, L"&Open folder in Explorer");
+    AppendMenuW(m, MF_STRING | (path.empty() ? MF_GRAYED : 0), IDM_COPYPATH, copyLabel);
+    SetMenuDefaultItem(m, IDM_OPENFOLDER, FALSE);
+    int cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+    DestroyMenu(m);
+    if (cmd == IDM_OPENFOLDER) OpenInExplorer(hwnd, exPath);
+    else if (cmd == IDM_COPYPATH) CopyToClipboard(hwnd, exPath.empty() ? path : exPath);
+}
+
+static void ShowFileMenu(HWND hwnd, LPARAM lp) {
+    POINT pt;
+    int sel = ContextMenuRow(g_lvFiles, lp, &pt);
+    if (sel < 0 || (size_t)sel >= g_fileRows.size()) return;
+    ShowPathMenu(hwnd, pt, g_fileRows[sel][4], L"&Copy path");
+}
+
+// Executable path of a process list row. Groups use the path of their first member
+// whose path is known.
+static std::wstring RowImagePath(Agg* a) {
+    if (!a->image.empty() || a->isGroup) return a->image;
+    // Not looked up yet (first I/O happened within the last second): try now.
+    ProcEntry* p = static_cast<ProcEntry*>(a);
+    AcquireSRWLockShared(&g_lock);
+    bool alive = p->alive;
+    DWORD pid = p->pid;
+    ReleaseSRWLockShared(&g_lock);
+    return alive ? QueryImagePath(pid) : std::wstring();
+}
+
+static void ShowProcMenu(HWND hwnd, LPARAM lp) {
+    POINT pt;
+    int sel = ContextMenuRow(g_lvProcs, lp, &pt);
+    if (sel < 0 || (size_t)sel >= g_procRowData.size()) return;
+    ShowPathMenu(hwnd, pt, RowImagePath(g_procRowData[sel].a), L"&Copy executable path");
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) {   // Explorer restarted
         TrayAdd();
@@ -1586,6 +1728,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     }
+    case WM_CONTEXTMENU:
+        if ((HWND)wp == g_lvFiles) { ShowFileMenu(hwnd, lp); return 0; }
+        if ((HWND)wp == g_lvProcs) { ShowProcMenu(hwnd, lp); return 0; }
+        break;
     case WM_ENDSESSION:
         if (wp) { Shell_NotifyIconW(NIM_DELETE, &g_nid); StopTracing(); }
         return 0;
@@ -1602,6 +1748,7 @@ static BOOL WINAPI ConsoleCtrl(DWORD) { StopTracing(); return FALSE; }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_inst = inst;
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);   // for SHOpenFolderAndSelectItems
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
     QueryPerformanceFrequency(&g_qpf);

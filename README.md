@@ -31,11 +31,14 @@ Every process that did file I/O, with read/s, write/s, total read and total writ
 
 - Click a column header to sort; an arrow shows the sort column and direction.
 - Select a process to show its own most written files in the bottom list.
+- Right-click a process for **Open folder in Explorer**, which opens the folder of its executable with the file selected, or **Copy executable path**. The path is recorded the first time the process does I/O, so this also works for processes that have exited.
 - **Group processes by name**: when this is ticked, all processes with the same executable name (for example every `chrome.exe`) are combined into one row. Their reads, writes, speeds and per-file data are summed. The *Processes* column then shows how many processes are in the group.
 
 ### Most written files (bottom list)
 
 The top 100 most written files for the selected drive, or for the selected process or group. Each row shows bytes written, bytes read, the process that wrote the most to the file, and the full path.
+
+Right-click a file for **Open folder in Explorer**, which opens the folder with the file selected, or **Copy path**. If the file has since been deleted, the nearest folder that still exists is opened.
 
 ### Other
 
